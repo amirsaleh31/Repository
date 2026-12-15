@@ -47,7 +47,8 @@ interface BuilderWorkspaceProps {
   elapsedSeconds: number;
   streamedItemsCount: number;
   onGenerate: (overrideConfig?: GenerationConfig) => void;
-  errorMsg: string | null;
+  pdfHandle: PdfDocumentHandle | null;
+  setPdfHandle: (handle: PdfDocumentHandle | null) => void;
 }
 
 const ALL_MODES: AssessmentMode[] = [
@@ -84,13 +85,13 @@ export const BuilderWorkspace: React.FC<BuilderWorkspaceProps> = ({
   elapsedSeconds,
   streamedItemsCount,
   onGenerate,
-  errorMsg,
+  pdfHandle,
+  setPdfHandle,
 }) => {
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const imgInputRef = useRef<HTMLInputElement>(null);
   const txtInputRef = useRef<HTMLInputElement>(null);
 
-  const [pdfHandle, setPdfHandle] = useState<PdfDocumentHandle | null>(null);
   const [pdfStatus, setPdfStatus] = useState<string>("");
   const [pdfProgress, setPdfProgress] = useState<{ current: number; total: number } | null>(null);
   const [isExtractingPdf, setIsExtractingPdf] = useState(false);
@@ -487,15 +488,6 @@ export const BuilderWorkspace: React.FC<BuilderWorkspaceProps> = ({
           </div>
         )}
       </section>
-
-      {errorMsg && (
-        <div
-          role="alert"
-          className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800"
-        >
-          {errorMsg}
-        </div>
-      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Right/Main Column: Source Textbook + Vocabulary */}

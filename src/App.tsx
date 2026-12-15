@@ -25,6 +25,7 @@ import {
   saveBranding,
   saveWeaknessRecord,
 } from "./utils/storage";
+import { extractPdfRange, type PdfDocumentHandle } from "./utils/pdfExtractor";
 
 type ActiveTab = "builder" | "studio" | "quiz" | "weakness";
 
@@ -70,6 +71,7 @@ export default function App() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [streamedItemsCount, setStreamedItemsCount] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pdfHandle, setPdfHandle] = useState<PdfDocumentHandle | null>(null);
 
   useEffect(() => {
     saveBranding(branding);
@@ -91,9 +93,39 @@ export default function App() {
   const handleGenerate = async (overrideConfig?: GenerationConfig) => {
     const activeConfig = overrideConfig || config;
     setErrorMsg(null);
+
+    let effectiveText = sourceText;
+    let effectiveImages = sourceImages;
+
+    // If a PDF was uploaded but user clicked Generate directly, auto-extract the selected page range
+    if (!effectiveText.trim() && effectiveImages.length === 0 && pdfHandle) {
+      setIsGenerating(true);
+      try {
+        const extracted = await extractPdfRange(
+          pdfHandle,
+          activeConfig.fromPage,
+          activeConfig.toPage
+        );
+        if (extracted.text.trim()) {
+          effectiveText = extracted.text;
+          setSourceText(extracted.text);
+        }
+        if (extracted.images.length > 0) {
+          effectiveImages = extracted.images;
+          setSourceImages(extracted.images);
+        }
+      } catch (err) {
+        setIsGenerating(false);
+        setErrorMsg(
+          `تعذر استخراج الصفحات من ملف PDF: ${err instanceof Error ? err.message : "خطأ غير متوقع"}`
+        );
+        return;
+      }
+    }
+
     if (
-      !sourceText.trim() &&
-      sourceImages.length === 0 &&
+      !effectiveText.trim() &&
+      effectiveImages.length === 0 &&
       !activeConfig.unitTopic.trim() &&
       !(activeConfig.customInstruction || "").trim()
     ) {
@@ -106,106 +138,139 @@ export default function App() {
     setStreamedItemsCount(0);
     try {
       const selectedVocab = vocabList.filter((v) => v.selected);
-      const res = await fetch("/api/generate-assessment-stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sourceText,
-          images: sourceImages,
-          config: activeConfig,
-          selectedVocab,
-        }),
+      const payloadBody = JSON.stringify({
+        sourceText: effectiveText,
+        images: effectiveImages,
+        config: activeConfig,
+        selectedVocab,
       });
 
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || "تعذر توليد الأسئلة من الخادم");
-      }
-
-      const reader = res.body?.getReader();
-      if (!reader) {
-        throw new Error("تعذر قراءة تدفق الاستجابة من الخادم.");
-      }
-
-      const decoder = new TextDecoder("utf-8");
-      let sseBuffer = "";
-      let jsonBuffer = "";
       let verifiedData: {
         dictationItems?: Partial<DictationItem>[];
         questions?: Partial<QuestionItem>[];
       } | null = null;
 
-      const processSseLine = (rawLine: string) => {
-        const trimmed = rawLine.trim();
-        if (!trimmed.startsWith("data:")) return;
-        const payloadStr = trimmed.slice(5).trim();
-        if (!payloadStr) return;
-        const evt = JSON.parse(payloadStr) as {
-          chunk?: string;
-          done?: boolean;
-          assessment?: {
-            dictationItems?: Partial<DictationItem>[];
-            questions?: Partial<QuestionItem>[];
-          };
-          error?: string;
-        };
-        if (evt.error) {
-          throw new Error(evt.error);
+      try {
+        const res = await fetch("/api/generate-assessment-stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payloadBody,
+        });
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || "تعذر توليد الأسئلة من الخادم");
         }
-        if (evt.chunk) {
-          jsonBuffer += evt.chunk;
-          const matches = jsonBuffer.match(/"prompt"\s*:/g);
-          if (matches) {
-            setStreamedItemsCount(matches.length);
+
+        const reader = res.body?.getReader();
+        if (reader) {
+          const decoder = new TextDecoder("utf-8");
+          let sseBuffer = "";
+          let jsonBuffer = "";
+
+          const processSseLine = (rawLine: string) => {
+            const trimmed = rawLine.trim();
+            if (!trimmed.startsWith("data:")) return;
+            const payloadStr = trimmed.slice(5).trim();
+            if (!payloadStr) return;
+            const evt = JSON.parse(payloadStr) as {
+              chunk?: string;
+              done?: boolean;
+              assessment?: {
+                dictationItems?: Partial<DictationItem>[];
+                questions?: Partial<QuestionItem>[];
+              };
+              error?: string;
+            };
+            if (evt.error) {
+              throw new Error(evt.error);
+            }
+            if (evt.chunk) {
+              jsonBuffer += evt.chunk;
+              const matches = jsonBuffer.match(/"prompt"\s*:/g);
+              if (matches) {
+                setStreamedItemsCount(matches.length);
+              }
+            }
+            if (evt.done && evt.assessment) {
+              verifiedData = evt.assessment;
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            sseBuffer += decoder.decode(value, { stream: true });
+
+            const lines = sseBuffer.split("\n");
+            sseBuffer = lines.pop() || "";
+
+            for (const line of lines) {
+              processSseLine(line);
+            }
+          }
+
+          if (sseBuffer.trim()) {
+            processSseLine(sseBuffer);
+          }
+
+          if (!verifiedData && jsonBuffer.trim()) {
+            const cleanJson = jsonBuffer
+              .trim()
+              .replace(/^```json\s*/i, "")
+              .replace(/^```\s*/i, "")
+              .replace(/```$/i, "")
+              .trim();
+            verifiedData = JSON.parse(cleanJson);
           }
         }
-        if (evt.done && evt.assessment) {
-          verifiedData = evt.assessment;
-        }
-      };
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        sseBuffer += decoder.decode(value, { stream: true });
-
-        const lines = sseBuffer.split("\n");
-        sseBuffer = lines.pop() || "";
-
-        for (const line of lines) {
-          processSseLine(line);
+      } catch (streamErr) {
+        // If SSE failed due to proxy buffering or incomplete stream, fall back to direct JSON endpoint
+        const msg = streamErr instanceof Error ? streamErr.message : "";
+        if (msg.includes("مفتاح") || msg.includes("403") || msg.includes("429")) {
+          throw streamErr;
         }
       }
 
-      if (sseBuffer.trim()) {
-        processSseLine(sseBuffer);
+      const expectedQuestionsCount =
+        activeConfig.mode === "daily_quiz"
+          ? Math.max(1, activeConfig.dailyMcqCount + activeConfig.dailyTranslationCount)
+          : Math.max(1, activeConfig.easyCount + activeConfig.mediumCount + activeConfig.hardCount);
+
+      if (
+        !verifiedData ||
+        (expectedQuestionsCount > 0 &&
+          (!verifiedData.questions || verifiedData.questions.length === 0)) ||
+        ((!verifiedData.questions || verifiedData.questions.length === 0) &&
+          (!verifiedData.dictationItems || verifiedData.dictationItems.length === 0))
+      ) {
+        const fallbackRes = await fetch("/api/generate-assessment", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payloadBody,
+        });
+        const fallbackData = await fallbackRes.json();
+        if (!fallbackRes.ok) {
+          throw new Error(fallbackData.error || "تعذر توليد الأسئلة من الخادم");
+        }
+        verifiedData = fallbackData;
       }
 
-      let data = verifiedData;
-      if (!data) {
-        const cleanJson = jsonBuffer
-          .trim()
-          .replace(/^```json\s*/i, "")
-          .replace(/^```\s*/i, "")
-          .replace(/```$/i, "")
-          .trim();
-        data = JSON.parse(cleanJson || '{"dictationItems":[],"questions":[]}');
-      }
+      const resolvedData = verifiedData ?? { dictationItems: [], questions: [] };
 
-      const resolvedData = data ?? { dictationItems: [], questions: [] };
-
-      const dictationItems: DictationItem[] = (resolvedData.dictationItems || []).map(
-        (d: Partial<DictationItem>) => ({
+      const dictationItems: DictationItem[] = (resolvedData.dictationItems || [])
+        .filter((d) => d && typeof d.prompt === "string" && d.prompt.trim().length > 0)
+        .map((d: Partial<DictationItem>) => ({
           id: createId("dic"),
           prompt: d.prompt || "",
           answer: d.answer || "",
           partOfSpeech: d.partOfSpeech || "",
           points: Number(d.points) || activeConfig.pointsPerDictation || 1,
-        })
-      );
+        }));
 
-      const questions: QuestionItem[] = (resolvedData.questions || []).map(
-        (q: Partial<QuestionItem>) => {
+      const questions: QuestionItem[] = (resolvedData.questions || [])
+        .filter((q) => q && typeof q.prompt === "string" && q.prompt.trim().length > 0)
+        .map((q: Partial<QuestionItem>) => {
           const isSubjective =
             q.type === "translation" ||
             q.type === "essay" ||
@@ -228,11 +293,13 @@ export default function App() {
             translationDirection: q.translationDirection,
             writingLines: q.writingLines || (q.type === "writing_prompt" ? 6 : 2),
           };
-        }
-      );
+        });
 
       if (questions.length === 0 && dictationItems.length === 0) {
         throw new Error("لم ترجع أي أسئلة صالحة من التوليد. يرجى إعادة المحاولة.");
+      }
+      if (expectedQuestionsCount > 0 && questions.length === 0) {
+        throw new Error("تعذر عرض الأسئلة في هذا الطلب، يرجى الضغط على توليد مرة أخرى.");
       }
 
       const extractedVocab: VocabItem[] =
@@ -445,6 +512,21 @@ export default function App() {
 
       {/* Main Content */}
       <main className="px-4 py-6 sm:px-6">
+        {errorMsg && (
+          <div
+            role="alert"
+            className="no-print mx-auto mb-5 flex max-w-[1320px] items-center justify-between gap-3 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm font-semibold text-red-900"
+          >
+            <span>{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMsg(null)}
+              className="rounded px-2 py-1 text-xs text-red-700 hover:bg-red-100"
+            >
+              إغلاق
+            </button>
+          </div>
+        )}
         {activeTab === "builder" && (
           <BuilderWorkspace
             sourceText={sourceText}
@@ -459,7 +541,8 @@ export default function App() {
             elapsedSeconds={elapsedSeconds}
             streamedItemsCount={streamedItemsCount}
             onGenerate={handleGenerate}
-            errorMsg={errorMsg}
+            pdfHandle={pdfHandle}
+            setPdfHandle={setPdfHandle}
           />
         )}
 

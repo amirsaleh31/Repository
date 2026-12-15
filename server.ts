@@ -454,16 +454,27 @@ app.post("/api/generate-assessment-stream", async (req, res) => {
     }
 
     let parsed = parseJsonSafely(fullText);
+    if (parsed) {
+      parsed.questions = parsed.questions.filter(
+        (q): q is Record<string, unknown> =>
+          Boolean(q && typeof q === "object" && typeof (q as Record<string, unknown>).prompt === "string" && String((q as Record<string, unknown>).prompt).trim())
+      );
+      parsed.dictationItems = parsed.dictationItems.filter(
+        (d): d is Record<string, unknown> =>
+          Boolean(d && typeof d === "object" && typeof (d as Record<string, unknown>).prompt === "string" && String((d as Record<string, unknown>).prompt).trim())
+      );
+    }
 
     // Guarantee questions are never silently empty or truncated
-    if (
-      !parsed ||
-      (expectedQuestions > 0 && parsed.questions.length === 0)
-    ) {
+    if (!parsed || (expectedQuestions > 0 && parsed.questions.length === 0)) {
+      const recoveryPrompt =
+        parsed && parsed.dictationItems.length > 0 && expectedQuestions > 0
+          ? `${prompt}\n\nتنبيه هام: تم توليد كلمات التسميع، والمطلوب الآن توليد مصفوفة questions كاملة (${expectedQuestions} سؤال على الأقل) وعدم تركها فارغة أبداً.`
+          : prompt;
       const recovery = await runInteractionWithRetry({
         model,
         thinkingLevel: "low",
-        input: multimodalInput,
+        input: buildMultimodalInput(recoveryPrompt, images),
         system_instruction:
           "أنت مولد اختبارات دقيقة للمعلمين. أنشئ مصفوفة questions كاملة ومطابقة للأعداد المطلوبة في JSON صالح.",
         store: false,
@@ -475,11 +486,29 @@ app.post("/api/generate-assessment-stream", async (req, res) => {
       });
       const recovered = parseJsonSafely(recovery.output_text || "");
       if (recovered) {
-        parsed = recovered;
+        recovered.questions = recovered.questions.filter(
+          (q): q is Record<string, unknown> =>
+            Boolean(q && typeof q === "object" && typeof (q as Record<string, unknown>).prompt === "string" && String((q as Record<string, unknown>).prompt).trim())
+        );
+        recovered.dictationItems = recovered.dictationItems.filter(
+          (d): d is Record<string, unknown> =>
+            Boolean(d && typeof d === "object" && typeof (d as Record<string, unknown>).prompt === "string" && String((d as Record<string, unknown>).prompt).trim())
+        );
+        parsed = {
+          questions: recovered.questions.length > 0 ? recovered.questions : parsed?.questions || [],
+          dictationItems:
+            recovered.dictationItems.length > 0
+              ? recovered.dictationItems
+              : parsed?.dictationItems || [],
+        };
       }
     }
 
-    if (!parsed || (parsed.questions.length === 0 && parsed.dictationItems.length === 0)) {
+    if (
+      !parsed ||
+      (expectedQuestions > 0 && parsed.questions.length === 0) ||
+      (parsed.questions.length === 0 && parsed.dictationItems.length === 0)
+    ) {
       res.write(
         `data: ${JSON.stringify({ error: "لم يتم توليد أسئلة صالحة، يرجى المحاولة مرة أخرى." })}\n\n`
       );
@@ -524,17 +553,18 @@ app.post("/api/generate-assessment", async (req, res) => {
     }
 
     const { model, thinking_level } = resolveModelAndConfig(config.fastMode !== false);
-    const { prompt, schema } = buildAssessmentPromptAndSchema({
+    const { prompt, schema, expectedQuestions } = buildAssessmentPromptAndSchema({
       sourceText,
       images,
       config,
       selectedVocab,
     });
+    const multimodalInput = buildMultimodalInput(prompt, images);
 
     const interaction = await runInteractionWithRetry({
       model,
       thinkingLevel: thinking_level,
-      input: buildMultimodalInput(prompt, images),
+      input: multimodalInput,
       system_instruction:
         "أنت مولد اختبارات سريعة ودقيقة للمعلمين. التزم بالأعداد والمخطط JSON دون أي نص إضافي.",
       store: false,
@@ -545,10 +575,65 @@ app.post("/api/generate-assessment", async (req, res) => {
       },
     });
 
-    const parsed = parseJsonSafely(interaction.output_text || "") || {
-      dictationItems: [],
-      questions: [],
-    };
+    let parsed = parseJsonSafely(interaction.output_text || "");
+    if (parsed) {
+      parsed.questions = parsed.questions.filter(
+        (q): q is Record<string, unknown> =>
+          Boolean(q && typeof q === "object" && typeof (q as Record<string, unknown>).prompt === "string" && String((q as Record<string, unknown>).prompt).trim())
+      );
+      parsed.dictationItems = parsed.dictationItems.filter(
+        (d): d is Record<string, unknown> =>
+          Boolean(d && typeof d === "object" && typeof (d as Record<string, unknown>).prompt === "string" && String((d as Record<string, unknown>).prompt).trim())
+      );
+    }
+
+    if (!parsed || (expectedQuestions > 0 && parsed.questions.length === 0)) {
+      const recoveryPrompt =
+        parsed && parsed.dictationItems.length > 0 && expectedQuestions > 0
+          ? `${prompt}\n\nتنبيه هام: تم توليد كلمات التسميع، والمطلوب الآن توليد مصفوفة questions كاملة (${expectedQuestions} سؤال على الأقل) وعدم تركها فارغة أبداً.`
+          : prompt;
+      const recovery = await runInteractionWithRetry({
+        model,
+        thinkingLevel: "low",
+        input: buildMultimodalInput(recoveryPrompt, images),
+        system_instruction:
+          "أنت مولد اختبارات دقيقة للمعلمين. أنشئ مصفوفة questions كاملة ومطابقة للأعداد المطلوبة في JSON صالح.",
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema,
+        },
+      });
+      const recovered = parseJsonSafely(recovery.output_text || "");
+      if (recovered) {
+        recovered.questions = recovered.questions.filter(
+          (q): q is Record<string, unknown> =>
+            Boolean(q && typeof q === "object" && typeof (q as Record<string, unknown>).prompt === "string" && String((q as Record<string, unknown>).prompt).trim())
+        );
+        recovered.dictationItems = recovered.dictationItems.filter(
+          (d): d is Record<string, unknown> =>
+            Boolean(d && typeof d === "object" && typeof (d as Record<string, unknown>).prompt === "string" && String((d as Record<string, unknown>).prompt).trim())
+        );
+        parsed = {
+          questions: recovered.questions.length > 0 ? recovered.questions : parsed?.questions || [],
+          dictationItems:
+            recovered.dictationItems.length > 0
+              ? recovered.dictationItems
+              : parsed?.dictationItems || [],
+        };
+      }
+    }
+
+    if (
+      !parsed ||
+      (expectedQuestions > 0 && parsed.questions.length === 0) ||
+      (parsed.questions.length === 0 && parsed.dictationItems.length === 0)
+    ) {
+      res.status(502).json({ error: "لم يتم توليد أسئلة صالحة، يرجى المحاولة مرة أخرى." });
+      return;
+    }
+
     res.json(parsed);
   } catch (err) {
     const { status, message } = formatApiError(err);
